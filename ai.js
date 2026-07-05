@@ -139,6 +139,35 @@ function buildPromptB(creative, structure, comboView) {
   return `请把以下组合展开成完整方案。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
 
+// ---------- Prompt C:变量库扩展(基于现有参数举一反三,补充更多参数) ----------
+const SYSTEM_C = `你是"创意连连看"产品的变量库扩展引擎。用户在某个变量库上点了"AI 补充参数",希望你基于这个库现有的参数,发散补充一批**同一维度、同一抽象层级、风格一致**的新参数,供用户挑选入库。
+
+这个库代表创意矩阵中的一个"变量维度"(比如"目标用户场景""下游出口平台""价值捕获方式"),里面的每个参数是这个维度下的一个具体取值。你的任务是把这个维度想得更全:补充现有参数没覆盖到的取值,帮用户打开思路。
+
+要求:
+1. 紧扣这个库的主题(name / description)和现有参数所体现的抽象层级。补充项要和现有参数是"同类事物、可以并列摆在一起"的,不要跑到上位概念或下位细节。
+2. **不要重复**已有参数,也不要只是把已有参数换个说法。要提供**新的、有区分度**的取值。
+3. 追求**多样性和启发性**:覆盖现有参数没涉及的子方向、边缘人群、非显而易见的可能性,而不是只在已有的几个附近打转。
+4. 标签风格与库内已有参数保持一致(简洁的名词短语,长度相近)。
+5. 每个补充项给一句话 reason,说明它是什么、为什么值得纳入这个维度(帮用户快速判断)。
+6. 数量:给出 8-12 个高质量补充项,宁精勿滥,不要为了凑数塞入牵强的项。
+
+只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
+{
+  "suggestions": [
+    { "label": "参数标签", "reason": "一句话说明这是什么、为什么纳入这个维度" }
+  ]
+}`;
+
+function buildPromptC(vdb, existingLabels, contextSlots) {
+  const ctx = {
+    变量库: { name: vdb.name, description: vdb.description || '' },
+    现有参数: existingLabels,
+    该库在结构中的用途: contextSlots && contextSlots.length ? contextSlots : '(暂未被任何结构槽位引用,请仅依据库主题与现有参数来扩展)',
+  };
+  return `请为以下变量库补充更多同维度参数。上下文:\n${JSON.stringify(ctx, null, 2)}`;
+}
+
 async function decompose(rawInput, structures, variableDbs) {
   return callClaude(SYSTEM_A, buildPromptA(rawInput, structures, variableDbs), 8000);
 }
@@ -147,4 +176,8 @@ async function generatePlan(creative, structure, comboView) {
   return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView), 4000);
 }
 
-module.exports = { decompose, generatePlan, MODEL };
+async function expandLibrary(vdb, existingLabels, contextSlots) {
+  return callClaude(SYSTEM_C, buildPromptC(vdb, existingLabels, contextSlots), 3000);
+}
+
+module.exports = { decompose, generatePlan, expandLibrary, MODEL };

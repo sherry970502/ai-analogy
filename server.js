@@ -243,6 +243,57 @@ app.delete('/api/dbs/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// AI 补充参数:基于该库现有参数举一反三,返回候选(不落库,由用户挑选后再入库)
+app.post('/api/dbs/:id/expand', wrap(async (req, res) => {
+  const v = db.prepare('SELECT * FROM variable_dbs WHERE id = ?').get(req.params.id);
+  if (!v) return res.status(404).json({ error: '变量库不存在' });
+
+  const existingLabels = db.prepare('SELECT label FROM parameters WHERE variable_db_id = ? ORDER BY created_at').all(v.id).map((r) => r.label);
+  // 该库在哪些结构槽位里被用到:给 AI 一点用途上下文
+  const contextSlots = db.prepare(`
+    SELECT st.name AS structure_name, st.description AS structure_desc, s.name AS slot_name
+    FROM slots s JOIN structures st ON st.id = s.structure_id
+    WHERE s.variable_db_id = ?`).all(v.id)
+    .map((r) => ({ 结构: r.structure_name, 结构说明: r.structure_desc, 槽位: r.slot_name }));
+
+  const result = await ai.expandLibrary(v, existingLabels, contextSlots);
+  // 过滤掉与现有参数完全同名的建议(大小写/空白无关)
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  const existingSet = new Set(existingLabels.map(norm));
+  const seen = new Set();
+  const suggestions = (result.suggestions || [])
+    .filter((s) => s && s.label && s.label.trim())
+    .filter((s) => { const k = norm(s.label); if (existingSet.has(k) || seen.has(k)) return false; seen.add(k); return true; })
+    .map((s) => ({ label: s.label.trim(), reason: (s.reason || '').trim() }));
+
+  res.json({ suggestions });
+}));
+
+// 批量入库(AI 补充参数确认后一次性写入;同库同名去重)
+app.post('/api/parameters/batch', wrap(async (req, res) => {
+  const { variable_db_id, items, source } = req.body;
+  if (!variable_db_id || !Array.isArray(items)) return res.status(400).json({ error: '批量入库数据不完整' });
+  const v = db.prepare('SELECT * FROM variable_dbs WHERE id = ?').get(variable_db_id);
+  if (!v) return res.status(404).json({ error: '变量库不存在' });
+
+  const t = now();
+  const existsStmt = db.prepare('SELECT id FROM parameters WHERE variable_db_id = ? AND label = ?');
+  const insParam = db.prepare('INSERT INTO parameters (id,variable_db_id,label,tags,constraint_note,source_creative_id,note,created_at) VALUES (?,?,?,?,?,?,?,?)');
+  const tags = source === 'ai_expand' ? ['ai_invented'] : [];
+  let inserted = 0, skipped = 0;
+  const tx = db.transaction(() => {
+    for (const it of items) {
+      const label = (it && it.label || '').trim();
+      if (!label) continue;
+      if (existsStmt.get(variable_db_id, label)) { skipped++; continue; }
+      insParam.run(uid('prm'), variable_db_id, label, JSON.stringify(tags), null, null, it.note || null, t);
+      inserted++;
+    }
+  });
+  tx();
+  res.json({ inserted, skipped });
+}));
+
 app.post('/api/parameters', wrap(async (req, res) => {
   const { variable_db_id, label, tags, constraint_note, note, source_creative_id } = req.body;
   if (!variable_db_id || !label) return res.status(400).json({ error: '参数数据不完整' });

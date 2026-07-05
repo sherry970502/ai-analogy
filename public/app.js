@@ -13,6 +13,7 @@ let pendingInput = '';        // 起点输入区暂存文本
 let ctxExpanded = false;      // 当前创意原文是否展开
 let libSelectedId = null;     // 库管理:当前选中的库
 let mergePick = [];
+let aiSuggest = null;         // 库管理 AI 补充:{ dbId, loading, items:[{label,reason,include}] }
 let expandedCreativeId = null;
 let expandedComboId = null;   // 创意库:展开查看的收藏方案
 
@@ -158,8 +159,9 @@ function renderWorkbench() {
     if (vdb) {
       chips = sortedParams(vdb).map((p) => {
         const selected = cur && cur.mode === 'params' && cur.ids.includes(p.id);
+        const tip = p.note ? `${p.label} — ${p.note}` : p.label;
         return `<span class="chip ${selected ? 'selected' : ''}"
-          title="${esc(p.note || '')}" onclick="App.toggleParam('${slot.id}','${p.id}',${slot.multi_select ? 1 : 0})">${esc(p.label)}</span>`;
+          title="${esc(tip)}" onclick="App.toggleParam('${slot.id}','${p.id}',${slot.multi_select ? 1 : 0})"><span class="chip-t">${esc(p.label)}</span></span>`;
       }).join('');
     }
     const wildSelected = cur && cur.mode === 'wildcard';
@@ -168,11 +170,11 @@ function renderWorkbench() {
         <div class="slot-name">${esc(slot.name)}${slot.multi_select ? ' <span class="muted">多选</span>' : ''}</div>
         <div class="db-anchor ${vdb ? 'ok' : 'placeholder'}">${vdb ? `⚓ ${esc(vdb.name)}${vdb.status === 'provisional' ? '(临时)' : ''}` : '⚠ 绑定库已删除'}</div>
       </div>
-      <div class="chips-v">
-        ${chips}
-        <span class="chip wildcard ${wildSelected ? 'selected' : ''}" onclick="App.toggleWildcard('${slot.id}')">✳ 让 AI 发明这一格</span>
-        ${vdb ? `<span class="chip add-new" onclick="App.addParamInline('${vdb.id}')">+ 创造新参数</span>` : ''}
+      <div class="chips-actions">
+        <span class="chip wildcard ${wildSelected ? 'selected' : ''}" onclick="App.toggleWildcard('${slot.id}')">✳ 让 AI 发明</span>
+        ${vdb ? `<span class="chip add-new" onclick="App.addParamInline('${vdb.id}')">+ 创造新参数</span>` : '<span></span>'}
       </div>
+      <div class="chips-wrap">${chips || '<span class="muted" style="font-size:12px">该库暂无参数</span>'}</div>
     </div>`;
     return (i > 0 ? '<div class="col-sep">×</div>' : '') + col;
   }).join('');
@@ -541,11 +543,53 @@ function dbPanelHtml(v) {
     </div>
     <div class="toolbar">
       <button class="small primary" ${locked ? 'disabled title="该库已锁定编辑"' : ''} onclick="App.addParam('${v.id}')">+ 新增参数</button>
+      <button class="small" ${locked || !S.api_key_configured ? 'disabled' : ''} title="${locked ? '该库已锁定编辑' : (!S.api_key_configured ? '需先配置 ANTHROPIC_API_KEY' : '基于现有参数,让 AI 补充更多同维度参数')}" onclick="App.aiExpand('${v.id}')">✨ AI 补充参数</button>
       <button class="small" onclick="App.mergeParams()" ${mergePick.length === 2 ? '' : 'disabled'}>归并选中的 2 个参数</button>
       <span class="muted">勾选两个重复参数后归并(保留先勾选的那个)</span>
     </div>
+    ${aiSuggestHtml(v)}
     <table><thead><tr><th>参数</th><th>标签/备注</th><th>来源创意</th><th>元数据</th><th>操作</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="5" class="muted">该库还没有参数</td></tr>'}</tbody></table>`;
+}
+
+// AI 补充参数:候选面板(仅当前库、当前打开时展示)
+function aiSuggestHtml(v) {
+  if (!aiSuggest || aiSuggest.dbId !== v.id) return '';
+  if (aiSuggest.loading) {
+    return `<div class="ai-suggest"><div class="muted"><span class="spinner"></span> AI 正在基于「${esc(v.name)}」现有参数举一反三补充中…</div></div>`;
+  }
+  if (!aiSuggest.items.length) {
+    return `<div class="ai-suggest">
+      <div class="ai-suggest-head"><b>✨ AI 补充参数</b> <span class="muted">没有可补充的新参数(或都与现有参数重复)</span>
+        <span style="margin-left:auto"></span>
+        <button class="small" onclick="App.aiExpandRetry('${v.id}')">重新生成</button>
+        <button class="small" onclick="App.aiSuggestClose()">关闭</button>
+      </div></div>`;
+  }
+  const chosen = aiSuggest.items.filter((it) => it.include).length;
+  const cards = aiSuggest.items.map((it, i) => `
+    <label class="ai-sugg-item ${it.include ? 'on' : ''}">
+      <input type="checkbox" ${it.include ? 'checked' : ''} onchange="App.aiSuggestToggle(${i}, this.checked)">
+      <div class="ai-sugg-body">
+        <input type="text" class="ai-sugg-label" value="${esc(it.label)}" onclick="event.preventDefault()" onchange="App.aiSuggestEdit(${i}, this.value)">
+        ${it.reason ? `<div class="muted">${esc(it.reason)}</div>` : ''}
+      </div>
+    </label>`).join('');
+  return `<div class="ai-suggest">
+    <div class="ai-suggest-head">
+      <b>✨ AI 补充候选</b>
+      <span class="muted">勾选要加入「${esc(v.name)}」的参数(可改文字)· 已选 ${chosen}/${aiSuggest.items.length}</span>
+      <span style="margin-left:auto"></span>
+      <button class="small" onclick="App.aiSuggestAll(true)">全选</button>
+      <button class="small" onclick="App.aiSuggestAll(false)">全不选</button>
+      <button class="small" onclick="App.aiExpandRetry('${v.id}')">重新生成</button>
+    </div>
+    <div class="ai-sugg-grid">${cards}</div>
+    <div class="toolbar" style="margin-bottom:0">
+      <button class="small primary" ${chosen ? '' : 'disabled'} onclick="App.aiSuggestConfirm('${v.id}')">✓ 加入选中的 ${chosen} 个参数</button>
+      <button class="small" onclick="App.aiSuggestClose()">取消</button>
+    </div>
+  </div>`;
 }
 
 // ============================================================
@@ -736,7 +780,7 @@ const App = {
   },
 
   // ---- 库管理 ----
-  selectLib(id) { libSelectedId = id; mergePick = []; render(); },
+  selectLib(id) { libSelectedId = id; mergePick = []; aiSuggest = null; render(); },
 
   async newDb() {
     const name = prompt('新变量库名称'); if (!name) return;
@@ -817,6 +861,45 @@ const App = {
     await api('POST', '/api/parameters/merge', { keep_id: keep.id, remove_id: remove.id });
     mergePick = [];
     await loadState(); render(); toast('归并完成');
+  },
+
+  // ---- 库管理:AI 补充参数 ----
+  async aiExpand(dbId) {
+    const v = byId(S.variable_dbs, dbId);
+    if (v && v.config && v.config.locked) return toast(`「${v.name}」已锁定编辑`);
+    if (!S.api_key_configured) return toast('需先配置 ANTHROPIC_API_KEY');
+    aiSuggest = { dbId, loading: true, items: [] };
+    render();
+    try {
+      const { suggestions } = await api('POST', `/api/dbs/${dbId}/expand`);
+      // 请求过程中用户可能切走了库;只在仍停留在该库时展示
+      if (!aiSuggest || aiSuggest.dbId !== dbId) return;
+      aiSuggest = { dbId, loading: false, items: suggestions.map((s) => ({ ...s, include: true })) };
+      render();
+      if (!suggestions.length) toast('AI 暂未给出新的补充参数,可重新生成');
+    } catch (e) {
+      if (aiSuggest && aiSuggest.dbId === dbId) aiSuggest = null;
+      render();
+      toast(`AI 补充失败:${e.message}`, 6000);
+    }
+  },
+  aiExpandRetry(dbId) { aiSuggest = null; this.aiExpand(dbId); },
+  aiSuggestToggle(i, checked) { if (aiSuggest && aiSuggest.items[i]) { aiSuggest.items[i].include = checked; render(); } },
+  aiSuggestEdit(i, val) { if (aiSuggest && aiSuggest.items[i]) aiSuggest.items[i].label = val; },
+  aiSuggestAll(on) { if (aiSuggest) { aiSuggest.items.forEach((it) => { it.include = on; }); render(); } },
+  aiSuggestClose() { aiSuggest = null; render(); },
+
+  async aiSuggestConfirm(dbId) {
+    if (!aiSuggest) return;
+    const items = aiSuggest.items.filter((it) => it.include && it.label.trim())
+      .map((it) => ({ label: it.label.trim(), note: it.reason || null }));
+    if (!items.length) return toast('请先勾选要加入的参数');
+    try {
+      const r = await api('POST', '/api/parameters/batch', { variable_db_id: dbId, items, source: 'ai_expand' });
+      aiSuggest = null;
+      await loadState(); render();
+      toast(`已加入 ${r.inserted} 个参数${r.skipped ? `,跳过重复 ${r.skipped} 个` : ''}`);
+    } catch (e) { toast(`入库失败:${e.message}`, 6000); }
   },
 };
 window.App = App;

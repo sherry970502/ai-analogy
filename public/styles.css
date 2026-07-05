@@ -64,10 +64,21 @@ label { font-size: 12px; color: #555; }
 .db-anchor.placeholder { color: #b45309; }
 .chips-v { display: flex; flex-direction: column; gap: 6px; }
 .chips-v .chip { display: block; text-align: center; }
+/* 操作置顶:「AI 发明 / 创造新参数」并排固定在参数上方 */
+.chips-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 2px; }
+.chips-actions .chip { display: flex; align-items: center; justify-content: center; text-align: center; }
+/* 参数用小标签自适应换行,一行自然排 2–3 个 */
+.chips-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips-wrap .chip {
+  flex: 0 1 auto; max-width: 100%; font-size: 12px; padding: 3px 9px; border-radius: 20px;
+  display: inline-flex; align-items: center; gap: 2px;
+}
+/* 超长参数单行截断为省略号(悬停 title 看全文),避免标签被撑高变形 */
+.chips-wrap .chip .chip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip {
-  border: 1px solid #cdd3de; border-radius: 10px; padding: 5px 10px;
-  cursor: pointer; user-select: none; background: #fff; font-size: 13px;
-  transition: all .1s; word-break: break-all;
+  border: 1px solid #cdd3de; border-radius: 10px; padding: 4px 10px;
+  cursor: pointer; user-select: none; background: #fff; font-size: 12.5px;
+  line-height: 1.35; transition: all .1s; word-break: break-word;
 }
 .chip:hover { border-color: #1c2330; }
 .chip.selected { background: #1c2330; color: #fff; border-color: #1c2330; }
@@ -151,6 +162,26 @@ th { color: #7a8194; font-weight: 500; font-size: 12px; }
 .lib-tab.active { background: #1c2330; color: #fff; border-color: #1c2330; }
 .lib-tab .cnt { opacity: .65; font-size: 12px; margin-left: 4px; }
 .lib-tab.special { border-style: dashed; }
+
+/* 库管理:AI 补充参数候选面板 */
+.ai-suggest {
+  background: #f7f4ff; border: 1px solid #d9cdfb; border-radius: 10px;
+  padding: 12px 14px; margin: 6px 0 12px;
+}
+.ai-suggest-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.ai-sugg-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.ai-sugg-item {
+  display: flex; gap: 8px; align-items: flex-start;
+  background: #fff; border: 1px solid #e3ddf5; border-radius: 8px;
+  padding: 8px 10px; cursor: pointer;
+}
+.ai-sugg-item.on { border-color: #7c3aed; box-shadow: 0 0 0 1px #7c3aed inset; }
+.ai-sugg-item input[type=checkbox] { margin-top: 3px; flex: 0 0 auto; }
+.ai-sugg-body { flex: 1; min-width: 0; }
+.ai-sugg-label { font-weight: 600; font-size: 13px; margin-bottom: 2px; padding: 3px 6px; }
 
 /* 创意列表展开 */
 .creative-full {

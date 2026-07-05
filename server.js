@@ -2,6 +2,7 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 // 读取项目根目录 .env(如存在),已有的环境变量不覆盖
 try {
@@ -18,6 +19,27 @@ const ai = require('./ai');
 
 const app = express();
 const PORT = process.env.PORT || 3210;
+
+// 访问口令:设置 ACCESS_PASSWORD 后,全站需通过 Basic Auth(浏览器原生弹窗)才能访问;
+// 用户名随意,只校验密码。未设置时不启用(避免本地开发被锁在门外)。
+const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD;
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+if (ACCESS_PASSWORD) {
+  app.use((req, res, next) => {
+    const m = (req.headers.authorization || '').match(/^Basic (.+)$/i);
+    if (m) {
+      const decoded = Buffer.from(m[1], 'base64').toString('utf8');
+      const pass = decoded.slice(decoded.indexOf(':') + 1);
+      if (safeEqual(pass, ACCESS_PASSWORD)) return next();
+    }
+    res.set('WWW-Authenticate', 'Basic realm="Creative Lianliankan"');
+    res.status(401).send('需要访问口令');
+  });
+}
+
 app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -349,6 +371,7 @@ app.post('/api/parameters/merge', wrap(async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`创意连连看已启动: http://localhost:${PORT}`);
+  console.log(ACCESS_PASSWORD ? '🔒 已启用访问口令(Basic Auth)' : '🔓 未设置 ACCESS_PASSWORD,当前无访问口令(任何人可访问)');
   if (!process.env.ANTHROPIC_API_KEY) {
     console.log('⚠️  未检测到 ANTHROPIC_API_KEY,AI 解构/生成功能不可用(种子数据浏览与库管理不受影响)');
   }

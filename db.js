@@ -63,7 +63,19 @@ CREATE TABLE IF NOT EXISTS combos (
   starred INTEGER DEFAULT 0,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS signals (
+  id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  source TEXT DEFAULT '手动',
+  enabled INTEGER DEFAULT 1,
+  created_at TEXT NOT NULL
+);
 `);
+
+// 迁移:combos 加 note 列(存 AI 推荐的 {axis, reason} JSON),老库自动补
+if (!db.prepare('PRAGMA table_info(combos)').all().some((c) => c.name === 'note')) {
+  db.exec('ALTER TABLE combos ADD COLUMN note TEXT');
+}
 
 // ---------- 种子数据(仅当数据库为空时灌入) ----------
 function seed() {

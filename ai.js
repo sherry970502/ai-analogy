@@ -113,6 +113,7 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
 4. summary:一句话说清商业模式——谁,通过什么方式,向谁提供什么,怎么收钱。
 5. scenario:讲一个具体的应用场景故事——一个具体的用户是谁、他遇到什么情况、他怎么用这个产品/服务、每一步发生什么、钱在哪个环节怎么付。要像讲例子一样讲,不要罗列概念。
 6. min_validation 必须是一周内可执行的、具体的最小验证动作(写清楚做什么、找谁、看什么指标)。
+7. 上下文若含「创意信条」(用户沉淀的长期打法),在自然贴合时优先体现在方案中,但不要生搬硬套。
 
 只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
 {
@@ -127,7 +128,7 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
   }
 }`;
 
-function buildPromptB(creative, structure, comboView) {
+function buildPromptB(creative, structure, comboView, signals = []) {
   const ctx = {
     创意原文: creative.raw_input,
     结构定义: {
@@ -136,6 +137,7 @@ function buildPromptB(creative, structure, comboView) {
     },
     用户选中的组合: comboView, // { 槽位名: ["参数标签"] 或 "WILDCARD" 或 "AUTO" }
   };
+  if (signals.length) ctx.创意信条 = signals;
   return `请把以下组合展开成完整方案。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
 
@@ -168,16 +170,56 @@ function buildPromptC(vdb, existingLabels, contextSlots) {
   return `请为以下变量库补充更多同维度参数。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
 
+// ---------- Prompt D:组合推荐(控制变量式举一反三,一次产出 5 个) ----------
+const SYSTEM_D = `你是"创意连连看"产品的组合推荐引擎。用户选定了一个创意结构(形态矩阵),你替他先做一轮"举一反三":基于种子创意,推荐 5 个值得展开的参数组合,供他审阅后再生成完整方案。
+
+方法(控制变量,禁止乱配):
+1. 先判断种子创意的"制胜核心":哪 1-2 个槽位的取值是这个创意成立的关键?这些格在多数推荐中保持固定。
+2. 每个推荐只在 1-2 个自由槽位上变化,且 5 个推荐的"变异轴"要彼此不同(如:换人群/换出口/换收费方式/换资产组合),铺开探索方向,不要挤在同一处打转。
+3. 优先使用槽位菜单中已有参数(用 param_id 精确引用,禁止编造 id);某个方向确实缺参数时,该槽位可填 "WILDCARD"(生成阶段会由 AI 发明新参数),全部推荐中 WILDCARD 总数不超过 2 个;某槽位取值对该推荐不关键时填 "AUTO"。
+4. 不要与"已有组合"重复或实质等价。
+5. 上下文若含「创意信条」(用户长期打法)与「背景资产」(公司优势等),优先推荐能体现它们的组合。
+6. reason 必须具体:一句话说清这个组合为什么值得一试(什么人、什么场景下成立),不要空话。
+
+只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
+{
+  "core": [ { "slot_name": "槽位名", "param_id": "prm_xxx", "why": "为什么这是制胜核心,一句话" } ],
+  "recommendations": [
+    {
+      "axis": "变异轴,2-6 个字,如:换人群",
+      "reason": "一句话说明为什么值得试,要具体",
+      "selections": { "槽位名": ["prm_xxx"] 或 "WILDCARD" 或 "AUTO" }
+    }
+  ]
+}
+规则:selections 必须覆盖所有槽位;单选槽位的数组恰好 1 个 id,多选槽位 1-3 个 id。`;
+
+function buildPromptD(creative, structure, slotMenus, existingFormulas, signals, contextLibs) {
+  const ctx = {
+    种子创意全文: creative.raw_input,
+    结构定义: { name: structure.name, description: structure.description },
+    槽位菜单: slotMenus, // [{slot_name, multi_select, variable_db, params:[{id,label}]}]
+    已有组合_请避开: existingFormulas,
+  };
+  if (signals.length) ctx.创意信条 = signals;
+  if (contextLibs.length) ctx.背景资产 = contextLibs;
+  return `请基于种子创意推荐 5 个组合。上下文:\n${JSON.stringify(ctx, null, 2)}`;
+}
+
 async function decompose(rawInput, structures, variableDbs) {
   return callClaude(SYSTEM_A, buildPromptA(rawInput, structures, variableDbs), 8000);
 }
 
-async function generatePlan(creative, structure, comboView) {
-  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView), 4000);
+async function generatePlan(creative, structure, comboView, signals = []) {
+  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView, signals), 4000);
 }
 
 async function expandLibrary(vdb, existingLabels, contextSlots) {
   return callClaude(SYSTEM_C, buildPromptC(vdb, existingLabels, contextSlots), 3000);
 }
 
-module.exports = { decompose, generatePlan, expandLibrary, MODEL };
+async function recommendCombos(creative, structure, slotMenus, existingFormulas, signals, contextLibs) {
+  return callClaude(SYSTEM_D, buildPromptD(creative, structure, slotMenus, existingFormulas, signals, contextLibs), 4000);
+}
+
+module.exports = { decompose, generatePlan, expandLibrary, recommendCombos, MODEL };

@@ -14,6 +14,7 @@ let ctxExpanded = false;      // 当前创意原文是否展开
 let libSelectedId = null;     // 库管理:当前选中的库
 let mergePick = [];
 let aiSuggest = null;         // 库管理 AI 补充:{ dbId, loading, items:[{label,reason,include}] }
+let recommending = false;     // 工作台:AI 推荐组合进行中
 let expandedCreativeId = null;
 let expandedComboId = null;   // 创意库:展开查看的收藏方案
 
@@ -187,11 +188,11 @@ function renderWorkbench() {
       : st === 'error' ? `<span class="status-badge error">失败</span> <button class="small" onclick="App.generateOne('${c.id}')">重试</button>`
       : '<span class="status-badge queued">待生成</span>';
     return `<div class="staged-item">
-      <div class="formula">${comboFormula(c, structure)}</div>
+      <div class="formula">${comboFormula(c, structure)}${comboNoteHtml(c)}</div>
       ${badge}
       <button class="small danger" onclick="App.deleteCombo('${c.id}')">删除</button>
     </div>`;
-  }).join('') : `<div class="muted">暂存区为空。在竖列中点选参数,拼好公式后点下方「加入组合清单」。</div>`;
+  }).join('') : `<div class="muted">暂存区为空。手动点选参数拼公式,或点「✨ AI 推荐组合」让 AI 先给几个。</div>`;
 
   // 悬浮公式操作栏(始终可见)
   const formulaHtml = structure.slots.map((slot) => {
@@ -212,7 +213,14 @@ function renderWorkbench() {
       <div class="matrix-grid">${cols}</div>
     </div>
     <div class="card">
-      <h2 style="margin-top:0">组合清单暂存区 <span class="muted">(${queued.length} 个待生成;加入清单不调用 AI)</span></h2>
+      <div class="toolbar" style="margin:0 0 8px">
+        <h2 style="margin:0">组合清单暂存区 <span class="muted">(${queued.length} 个待生成;加入清单不调用 AI)</span></h2>
+        <span style="margin-left:auto"></span>
+        <button class="small primary" onclick="App.recommend()" ${recommending || !S.api_key_configured ? 'disabled' : ''}
+          title="${S.api_key_configured ? 'AI 锁住种子创意的制胜核心,只变 1-2 格,推荐 5 个组合进暂存区' : '需先配置 ANTHROPIC_API_KEY'}">
+          ${recommending ? '<span class="spinner"></span> AI 推荐中…' : '✨ AI 推荐组合'}
+        </button>
+      </div>
       ${stagedHtml}
     </div>
     <div class="formula-bar fixed">
@@ -232,6 +240,13 @@ function comboFormula(combo, structure) {
     if (!v || v === 'AUTO' || (Array.isArray(v) && !v.length)) return `[AI自选]`;
     return `[${esc(v.map((id) => byId(S.parameters, id)?.label || '(已删参数)').join(' + '))}]`;
   }).join(' × ');
+}
+
+// AI 推荐的组合带 {axis, reason}:显示变异轴徽章 + 推荐理由
+function comboNoteHtml(combo) {
+  const n = combo.note;
+  if (!n || (!n.axis && !n.reason)) return '';
+  return `<div class="muted" style="margin-top:2px">${n.axis ? `<span class="tag ai_invented">✨ ${esc(n.axis)}</span> ` : ''}${esc(n.reason || '')}</div>`;
 }
 
 // ============================================================
@@ -294,10 +309,13 @@ function resultCardHtml(c, structure) {
   return `<div class="result-card card">
     <h4>${plan && plan.name ? esc(plan.name) : '方案'} ${c.starred ? '<span style="color:#d97706">★已收藏</span>' : ''}</h4>
     <div class="muted" style="margin-bottom:6px">${comboFormula(c, structure)}</div>
+    ${comboNoteHtml(c)}
     ${fillsHtml}
     ${plan ? sec('这是什么模式', plan.summary) + sec('具体应用场景', plan.scenario) + sec('为什么成立', plan.structure_logic) + sec('主要风险', plan.risks) + sec('一周内最小验证动作', plan.min_validation) : '<div class="muted">方案数据缺失</div>'}
     <div class="toolbar">
       <button class="small ${c.starred ? '' : 'primary'}" onclick="App.toggleStar('${c.id}', ${c.starred ? 0 : 1})">${c.starred ? '取消收藏(移回待处理)' : '★ 收藏进创意库'}</button>
+      <button class="small" onclick="App.saveSignalFrom(this.dataset.content)" data-content="${esc((plan && plan.summary) || '')}"
+        title="把这个方案的打法提炼成一句信条,以后 AI 推荐/生成会默认纳入考虑">⭐ 存为信条</button>
       <button class="small danger" onclick="App.deleteCombo('${c.id}', ${c.starred ? 1 : 0})">丢弃</button>
     </div>
   </div>`;
@@ -487,10 +505,27 @@ function renderLibrary() {
     <td class="muted">${S.creatives.filter((c) => c.structure_id === st.id).length} 个创意使用</td>
   </tr>`).join('');
 
+  const signalRows = (S.signals || []).length ? S.signals.map((sg) => `
+    <div class="staged-item">
+      <div class="formula" style="${sg.enabled ? '' : 'opacity:.45'}">${esc(sg.content)}
+        <span class="muted">· ${esc(sg.source)} · ${sg.created_at.slice(0, 10)}</span></div>
+      <label class="tag-toggle"><input type="checkbox" ${sg.enabled ? 'checked' : ''} onchange="App.toggleSignal('${sg.id}', this.checked)">启用</label>
+      <button class="small" onclick="App.editSignal('${sg.id}')">改</button>
+      <button class="small danger" onclick="App.deleteSignal('${sg.id}')">删</button>
+    </div>`).join('') : '<div class="muted">还没有信条。在「方案结果」里对好方案点「⭐ 存为信条」,或在这里手动添加。</div>';
+
   el.innerHTML = `
     <div class="card">
       <div class="lib-tabs">${tabs}</div>
       ${panel}
+    </div>
+    <div class="card">
+      <div class="toolbar" style="margin:0 0 8px">
+        <h2 style="margin:0">创意信条 <span class="muted">(你的长期打法,启用中的会自动注入 AI 推荐与方案生成)</span></h2>
+        <span style="margin-left:auto"></span>
+        <button class="small" onclick="App.addSignal()">+ 手动添加信条</button>
+      </div>
+      ${signalRows}
     </div>
     <div class="card">
       <h2 style="margin-top:0">结构列表</h2>
@@ -690,6 +725,61 @@ const App = {
     const failed = results.filter((r) => r.status === 'rejected').length;
     await loadState(); render();
     toast(failed ? `生成完成:${queued.length - failed} 成功,${failed} 失败(回工作台暂存区可重试)` : `全部 ${queued.length} 个方案生成完成`);
+  },
+
+  // AI 推荐组合:一次产出 5 个进暂存区,由用户审阅后再一键生成
+  async recommend() {
+    if (recommending || !currentCreativeId) return;
+    recommending = true; render();
+    try {
+      const r = await api('POST', `/api/creatives/${currentCreativeId}/recommend`);
+      await loadState();
+      const coreMsg = (r.core || []).length
+        ? `;AI 判定的制胜核心:${r.core.map((c) => `${c.slot_name}=${byId(S.parameters, c.param_id)?.label || '?'}`).join('、')}`
+        : '';
+      toast(`AI 推荐了 ${r.inserted} 个组合进暂存区${r.skipped ? `,跳过重复 ${r.skipped} 个` : ''}${coreMsg}`, 7000);
+    } catch (e) {
+      toast(`推荐失败:${e.message}`, 6000);
+    }
+    recommending = false; render();
+  },
+
+  // ---- 创意信条 ----
+  async saveSignalFrom(defaultText) {
+    const content = prompt('提炼为一句可复用的打法信条(以后 AI 推荐/生成会默认纳入考虑)', defaultText || '');
+    if (!content || !content.trim()) return;
+    try {
+      await api('POST', '/api/signals', { content: content.trim(), source: '从方案沉淀' });
+      await loadState(); render();
+      toast('已存入创意信条(库管理页可查看/停用)');
+    } catch (e) { toast(`保存失败:${e.message}`); }
+  },
+
+  async addSignal() {
+    const content = prompt('输入一句打法信条,比如:优先用东南亚渠道做冷启动');
+    if (!content || !content.trim()) return;
+    await api('POST', '/api/signals', { content: content.trim() });
+    await loadState(); render(); toast('已添加信条');
+  },
+
+  async editSignal(id) {
+    const s = byId(S.signals, id);
+    const content = prompt('修改信条', s.content);
+    if (!content || !content.trim()) return;
+    await api('PUT', `/api/signals/${id}`, { content: content.trim() });
+    await loadState(); render();
+  },
+
+  async toggleSignal(id, enabled) {
+    await api('PUT', `/api/signals/${id}`, { enabled });
+    await loadState(); render();
+  },
+
+  async deleteSignal(id) {
+    const s = byId(S.signals, id);
+    if (!confirm(`删除信条「${s.content.slice(0, 30)}…」?(临时不想用可以只停用)`)) return;
+    await api('DELETE', `/api/signals/${id}`);
+    await loadState(); render();
   },
 
   async adoptWildcard(dbId, btn) {

@@ -86,7 +86,9 @@ app.get('/api/state', wrap(async (req, res) => {
       .map((p) => ({ ...p, tags: safeParse(p.tags, []) })),
     creatives: db.prepare('SELECT * FROM creatives ORDER BY created_at DESC').all(),
     combos: db.prepare('SELECT * FROM combos ORDER BY created_at').all()
-      .map((c) => ({ ...c, selections: safeParse(c.selections, {}), generated_plan: c.generated_plan ? safeParse(c.generated_plan, null) : null, starred: !!c.starred })),
+      .map((c) => ({ ...c, selections: safeParse(c.selections, {}), generated_plan: c.generated_plan ? safeParse(c.generated_plan, null) : null, starred: !!c.starred, note: c.note ? safeParse(c.note, null) : null })),
+    signals: db.prepare('SELECT * FROM signals ORDER BY created_at').all()
+      .map((s) => ({ ...s, enabled: !!s.enabled })),
   });
 }));
 
@@ -187,6 +189,75 @@ app.put('/api/creatives/:id', wrap(async (req, res) => {
 }));
 
 // ---------- 流程 B:组合 ----------
+// AI 推荐组合:控制变量式举一反三,一次产出 5 个进暂存区(不生成完整方案)
+app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
+  const creative = db.prepare('SELECT * FROM creatives WHERE id = ?').get(req.params.id);
+  if (!creative) return res.status(404).json({ error: '创意不存在' });
+  const structure = getStructures().find((s) => s.id === creative.structure_id);
+  if (!structure) return res.status(400).json({ error: '该创意的结构已不存在' });
+
+  const paramStmt = db.prepare('SELECT id, label FROM parameters WHERE variable_db_id = ? ORDER BY created_at');
+  const slotMenus = structure.slots.map((sl) => ({
+    slot_name: sl.name,
+    multi_select: !!sl.multi_select,
+    variable_db: sl.variable_db_name,
+    params: paramStmt.all(sl.variable_db_id),
+  }));
+
+  // 背景资产:未绑定本结构槽位的库(如「公司优势资产」),作为软约束注入
+  const boundDbIds = new Set(structure.slots.map((sl) => sl.variable_db_id));
+  const contextLibs = getVariableDbs()
+    .filter((v) => !boundDbIds.has(v.id) && v.param_count > 0)
+    .map((v) => ({ 库: v.name, 参数: paramStmt.all(v.id).map((p) => p.label) }));
+
+  const signals = db.prepare('SELECT content FROM signals WHERE enabled = 1 ORDER BY created_at').all().map((r) => r.content);
+
+  // 已有组合(喂给 AI 避开 + 后端去重双保险)
+  const labelStmt = db.prepare('SELECT label FROM parameters WHERE id = ?');
+  const existingCombos = db.prepare('SELECT selections FROM combos WHERE creative_id = ?').all(creative.id)
+    .map((c) => safeParse(c.selections, {}));
+  const formulaOf = (sel) => structure.slots.map((sl) => {
+    const v = sel[sl.id];
+    if (v === 'WILDCARD') return '[AI发明]';
+    if (!v || v === 'AUTO' || !Array.isArray(v) || !v.length) return '[自动]';
+    return `[${v.map((pid) => labelStmt.get(pid)?.label || '?').join('+')}]`;
+  }).join('×');
+  const existingFormulas = existingCombos.map(formulaOf);
+
+  const result = await ai.recommendCombos(creative, structure, slotMenus, existingFormulas, signals, contextLibs);
+
+  // 校验与落库:param_id 必须真实存在且属于对应槽位的库,无效降级 AUTO;规范化去重
+  const menuIds = {};
+  slotMenus.forEach((m) => { menuIds[m.slot_name] = new Set(m.params.map((p) => p.id)); });
+  const canonical = (sel) => JSON.stringify(structure.slots.map((sl) => {
+    const v = sel[sl.id];
+    return Array.isArray(v) ? [...v].sort() : v;
+  }));
+  const seen = new Set(existingCombos.map(canonical));
+
+  const t = now();
+  const ins = db.prepare('INSERT INTO combos (id,creative_id,selections,status,note,created_at) VALUES (?,?,?,?,?,?)');
+  let inserted = 0, skipped = 0;
+  for (const rec of result.recommendations || []) {
+    const selections = {};
+    for (const slot of structure.slots) {
+      const v = rec.selections && rec.selections[slot.name];
+      if (v === 'WILDCARD') { selections[slot.id] = 'WILDCARD'; continue; }
+      if (!v || v === 'AUTO') { selections[slot.id] = 'AUTO'; continue; }
+      const ids = (Array.isArray(v) ? v : [v]).filter((pid) => menuIds[slot.name].has(pid));
+      if (!ids.length) { selections[slot.id] = 'AUTO'; continue; }
+      selections[slot.id] = slot.multi_select ? ids.slice(0, 3) : [ids[0]];
+    }
+    const key = canonical(selections);
+    if (seen.has(key)) { skipped++; continue; }
+    seen.add(key);
+    ins.run(uid('cmb'), creative.id, JSON.stringify(selections), 'queued',
+      JSON.stringify({ axis: String(rec.axis || '').slice(0, 12), reason: String(rec.reason || '').slice(0, 200) }), t);
+    inserted++;
+  }
+  res.json({ inserted, skipped, core: result.core || [] });
+}));
+
 // 加入组合清单(不调用 AI)
 app.post('/api/combos', wrap(async (req, res) => {
   const { creative_id, selections } = req.body;
@@ -227,10 +298,38 @@ app.post('/api/combos/:id/generate', wrap(async (req, res) => {
     });
   }
 
-  const result = await ai.generatePlan(creative, structure, comboView);
+  const signals = db.prepare('SELECT content FROM signals WHERE enabled = 1 ORDER BY created_at').all().map((r) => r.content);
+  const result = await ai.generatePlan(creative, structure, comboView, signals);
   db.prepare("UPDATE combos SET status='generated', generated_plan=? WHERE id=?")
     .run(JSON.stringify(result), combo.id);
   res.json({ id: combo.id, result });
+}));
+
+// ---------- 创意信条(长期打法,注入推荐与生成) ----------
+app.post('/api/signals', wrap(async (req, res) => {
+  const content = (req.body.content || '').trim();
+  if (!content) return res.status(400).json({ error: '信条内容不能为空' });
+  const id = uid('sig');
+  db.prepare('INSERT INTO signals (id,content,source,enabled,created_at) VALUES (?,?,?,1,?)')
+    .run(id, content.slice(0, 200), req.body.source || '手动', now());
+  res.json({ id });
+}));
+
+app.put('/api/signals/:id', wrap(async (req, res) => {
+  const s = db.prepare('SELECT * FROM signals WHERE id = ?').get(req.params.id);
+  if (!s) return res.status(404).json({ error: '信条不存在' });
+  const { content, enabled } = req.body;
+  db.prepare('UPDATE signals SET content=?, enabled=? WHERE id=?').run(
+    content !== undefined ? String(content).trim().slice(0, 200) : s.content,
+    enabled !== undefined ? (enabled ? 1 : 0) : s.enabled,
+    s.id
+  );
+  res.json({ ok: true });
+}));
+
+app.delete('/api/signals/:id', wrap(async (req, res) => {
+  db.prepare('DELETE FROM signals WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
 }));
 
 // ---------- 流程 C:库管理 ----------

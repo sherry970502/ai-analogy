@@ -76,6 +76,10 @@ CREATE TABLE IF NOT EXISTS signals (
 if (!db.prepare('PRAGMA table_info(combos)').all().some((c) => c.name === 'note')) {
   db.exec('ALTER TABLE combos ADD COLUMN note TEXT');
 }
+// 迁移:creatives 加 kind 列(seed=解构入库的种子创意 / goal=命题模式的目标)
+if (!db.prepare('PRAGMA table_info(creatives)').all().some((c) => c.name === 'kind')) {
+  db.exec("ALTER TABLE creatives ADD COLUMN kind TEXT DEFAULT 'seed'");
+}
 
 // ---------- 种子数据(仅当数据库为空时灌入) ----------
 function seed() {

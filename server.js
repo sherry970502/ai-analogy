@@ -188,57 +188,69 @@ app.put('/api/creatives/:id', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// ---------- 流程 B:组合 ----------
-// AI 推荐组合:控制变量式举一反三,一次产出 5 个进暂存区(不生成完整方案)
-app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
-  const creative = db.prepare('SELECT * FROM creatives WHERE id = ?').get(req.params.id);
-  if (!creative) return res.status(404).json({ error: '创意不存在' });
-  const structure = getStructures().find((s) => s.id === creative.structure_id);
-  if (!structure) return res.status(400).json({ error: '该创意的结构已不存在' });
+// 删除创意(连带其全部组合;入库的参数保留在变量库中)
+app.delete('/api/creatives/:id', wrap(async (req, res) => {
+  const c = db.prepare('SELECT * FROM creatives WHERE id = ?').get(req.params.id);
+  if (!c) return res.status(404).json({ error: '创意不存在' });
+  const tx = db.transaction(() => {
+    db.prepare('DELETE FROM combos WHERE creative_id = ?').run(c.id);
+    db.prepare('DELETE FROM creatives WHERE id = ?').run(c.id);
+  });
+  tx();
+  res.json({ ok: true });
+}));
 
+// ---------- 流程 B:组合 ----------
+// -- AI 推荐共用辅助 --
+function buildSlotMenus(structure) {
   const paramStmt = db.prepare('SELECT id, label FROM parameters WHERE variable_db_id = ? ORDER BY created_at');
-  const slotMenus = structure.slots.map((sl) => ({
+  return structure.slots.map((sl) => ({
     slot_name: sl.name,
     multi_select: !!sl.multi_select,
     variable_db: sl.variable_db_name,
     params: paramStmt.all(sl.variable_db_id),
   }));
+}
 
-  // 背景资产:未绑定本结构槽位的库(如「公司优势资产」),作为软约束注入
-  const boundDbIds = new Set(structure.slots.map((sl) => sl.variable_db_id));
-  const contextLibs = getVariableDbs()
+// 背景资产:未绑定指定槽位的库(如「公司优势资产」),作为软约束注入
+function getContextLibs(boundDbIds) {
+  const paramStmt = db.prepare('SELECT label FROM parameters WHERE variable_db_id = ? ORDER BY created_at');
+  return getVariableDbs()
     .filter((v) => !boundDbIds.has(v.id) && v.param_count > 0)
     .map((v) => ({ 库: v.name, 参数: paramStmt.all(v.id).map((p) => p.label) }));
+}
 
-  const signals = db.prepare('SELECT content FROM signals WHERE enabled = 1 ORDER BY created_at').all().map((r) => r.content);
+const getEnabledSignals = () =>
+  db.prepare('SELECT content FROM signals WHERE enabled = 1 ORDER BY created_at').all().map((r) => r.content);
 
-  // 已有组合(喂给 AI 避开 + 后端去重双保险)
+// 已有组合转为标签公式(喂给 AI 避开)
+function existingFormulasOf(creativeId, structure) {
   const labelStmt = db.prepare('SELECT label FROM parameters WHERE id = ?');
-  const existingCombos = db.prepare('SELECT selections FROM combos WHERE creative_id = ?').all(creative.id)
+  const existing = db.prepare('SELECT selections FROM combos WHERE creative_id = ?').all(creativeId)
     .map((c) => safeParse(c.selections, {}));
-  const formulaOf = (sel) => structure.slots.map((sl) => {
+  const formulas = existing.map((sel) => structure.slots.map((sl) => {
     const v = sel[sl.id];
     if (v === 'WILDCARD') return '[AI发明]';
     if (!v || v === 'AUTO' || !Array.isArray(v) || !v.length) return '[自动]';
     return `[${v.map((pid) => labelStmt.get(pid)?.label || '?').join('+')}]`;
-  }).join('×');
-  const existingFormulas = existingCombos.map(formulaOf);
+  }).join('×'));
+  return { existing, formulas };
+}
 
-  const result = await ai.recommendCombos(creative, structure, slotMenus, existingFormulas, signals, contextLibs);
-
-  // 校验与落库:param_id 必须真实存在且属于对应槽位的库,无效降级 AUTO;规范化去重
+// 校验 AI 推荐并落库:param_id 必须真实存在且属于对应槽位的库,无效降级 AUTO;规范化去重
+function insertRecommendations(creativeId, structure, slotMenus, recs, existingSelections) {
   const menuIds = {};
   slotMenus.forEach((m) => { menuIds[m.slot_name] = new Set(m.params.map((p) => p.id)); });
   const canonical = (sel) => JSON.stringify(structure.slots.map((sl) => {
     const v = sel[sl.id];
     return Array.isArray(v) ? [...v].sort() : v;
   }));
-  const seen = new Set(existingCombos.map(canonical));
+  const seen = new Set(existingSelections.map(canonical));
 
   const t = now();
   const ins = db.prepare('INSERT INTO combos (id,creative_id,selections,status,note,created_at) VALUES (?,?,?,?,?,?)');
   let inserted = 0, skipped = 0;
-  for (const rec of result.recommendations || []) {
+  for (const rec of recs) {
     const selections = {};
     for (const slot of structure.slots) {
       const v = rec.selections && rec.selections[slot.name];
@@ -251,11 +263,82 @@ app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
     const key = canonical(selections);
     if (seen.has(key)) { skipped++; continue; }
     seen.add(key);
-    ins.run(uid('cmb'), creative.id, JSON.stringify(selections), 'queued',
+    ins.run(uid('cmb'), creativeId, JSON.stringify(selections), 'queued',
       JSON.stringify({ axis: String(rec.axis || '').slice(0, 12), reason: String(rec.reason || '').slice(0, 200) }), t);
     inserted++;
   }
+  return { inserted, skipped };
+}
+
+// AI 推荐组合:一次产出 5 个进暂存区(不生成完整方案)。seed 创意走控制变量式
+// 举一反三(Prompt D);goal 命题走目标锚定推荐(Prompt E,结构已指定)
+app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
+  const creative = db.prepare('SELECT * FROM creatives WHERE id = ?').get(req.params.id);
+  if (!creative) return res.status(404).json({ error: '创意不存在' });
+  const structure = getStructures().find((s) => s.id === creative.structure_id);
+  if (!structure) return res.status(400).json({ error: '该创意的结构已不存在' });
+
+  const slotMenus = buildSlotMenus(structure);
+  const contextLibs = getContextLibs(new Set(structure.slots.map((sl) => sl.variable_db_id)));
+  const signals = getEnabledSignals();
+  const { existing, formulas } = existingFormulasOf(creative.id, structure);
+
+  let result;
+  if (creative.kind === 'goal') {
+    const candidates = [{ id: structure.id, name: structure.name, description: structure.description, slots: slotMenus }];
+    const interpretation = safeParse(creative.decomposition_json, {}).interpretation || '';
+    result = await ai.goalRecommend(creative.raw_input, candidates, formulas, signals, contextLibs, true, interpretation);
+  } else {
+    result = await ai.recommendCombos(creative, structure, slotMenus, formulas, signals, contextLibs);
+  }
+
+  const { inserted, skipped } = insertRecommendations(creative.id, structure, slotMenus, result.recommendations || [], existing);
   res.json({ inserted, skipped, core: result.core || [] });
+}));
+
+// 命题模式第一步:理解目标 + 选结构(便宜、不落库),返回给用户确认
+app.post('/api/goal/interpret', wrap(async (req, res) => {
+  const goal = (req.body.goal || '').trim();
+  if (!goal) return res.status(400).json({ error: '目标描述不能为空' });
+  const structures = getStructures();
+  if (!structures.length) return res.status(400).json({ error: '还没有任何结构,请先解构一个创意入库' });
+
+  const candidates = structures.map((st) => ({
+    id: st.id, name: st.name, description: st.description, slots: buildSlotMenus(st),
+  }));
+  const result = await ai.interpretGoal(goal, candidates);
+  const structure = structures.find((s) => s.id === result.structure_id) || structures[0];
+  res.json({
+    interpretation: String(result.interpretation || ''),
+    goal_title: String(result.goal_title || goal.slice(0, 12)).slice(0, 20),
+    structure_id: structure.id,
+    fit: result.fit === 'poor' ? 'poor' : 'good',
+    why: String(result.why || ''),
+  });
+}));
+
+// 命题模式第二步:用户确认理解与结构后 → 推荐 5 个组合 + 存为 goal 创意
+app.post('/api/goal/confirm', wrap(async (req, res) => {
+  const goal = (req.body.goal || '').trim();
+  const interpretation = (req.body.interpretation || '').trim();
+  const title = (req.body.title || '').trim();
+  if (!goal) return res.status(400).json({ error: '目标描述不能为空' });
+  const structure = getStructures().find((s) => s.id === req.body.structure_id);
+  if (!structure) return res.status(400).json({ error: '请选择一个有效的结构' });
+
+  const slotMenus = buildSlotMenus(structure);
+  const contextLibs = getContextLibs(new Set(structure.slots.map((sl) => sl.variable_db_id)));
+  const candidates = [{ id: structure.id, name: structure.name, description: structure.description, slots: slotMenus }];
+
+  const result = await ai.goalRecommend(goal, candidates, [], getEnabledSignals(), contextLibs, true, interpretation);
+
+  const creativeId = uid('crt');
+  db.prepare('INSERT INTO creatives (id,title,raw_input,structure_id,decomposition_json,kind,created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(creativeId, (title || goal.slice(0, 12)).slice(0, 20), goal, structure.id,
+      JSON.stringify({ interpretation }), 'goal', now());
+
+  const { inserted, skipped } = insertRecommendations(creativeId, structure, slotMenus, result.recommendations || [], []);
+  res.json({ creative_id: creativeId, structure_name: structure.name, inserted, skipped });
 }));
 
 // 加入组合清单(不调用 AI)
@@ -298,8 +381,11 @@ app.post('/api/combos/:id/generate', wrap(async (req, res) => {
     });
   }
 
-  const signals = db.prepare('SELECT content FROM signals WHERE enabled = 1 ORDER BY created_at').all().map((r) => r.content);
-  const result = await ai.generatePlan(creative, structure, comboView, signals);
+  const signals = getEnabledSignals();
+  const goalInfo = creative.kind === 'goal'
+    ? { interpretation: safeParse(creative.decomposition_json, {}).interpretation || '' }
+    : null;
+  const result = await ai.generatePlan(creative, structure, comboView, signals, goalInfo);
   db.prepare("UPDATE combos SET status='generated', generated_plan=? WHERE id=?")
     .run(JSON.stringify(result), combo.id);
   res.json({ id: combo.id, result });

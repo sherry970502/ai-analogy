@@ -15,6 +15,9 @@ let libSelectedId = null;     // 库管理:当前选中的库
 let mergePick = [];
 let aiSuggest = null;         // 库管理 AI 补充:{ dbId, loading, items:[{label,reason,include}] }
 let recommending = false;     // 工作台:AI 推荐组合进行中
+let goalText = '';            // 起点:命题模式输入暂存
+let goalRunning = false;      // 命题模式:AI 理解/推荐进行中
+let goalDraft = null;         // 命题确认草稿:{ goal, title, interpretation, structure_id, fit, why }
 let expandedCreativeId = null;
 let expandedComboId = null;   // 创意库:展开查看的收藏方案
 
@@ -93,6 +96,8 @@ function renderWorkbench() {
 
   // 解构确认态
   if (draft) { el.innerHTML = confirmHtml(); return; }
+  // 命题理解确认态
+  if (goalDraft) { el.innerHTML = goalConfirmHtml(); return; }
 
   // ---------- 起点态:两件独立的事——解构入库 / 举一反三 ----------
   if (!currentCreativeId) {
@@ -110,12 +115,26 @@ function renderWorkbench() {
         </div>
       </div>`;
 
+    const goalCard = `
+      <div class="card">
+        <h2 style="margin-top:0">② 带着问题来,让 AI 连连看 <span class="muted" style="font-weight:400">没有现成创意?描述你的目标,AI 从库里选结构并直接推荐组合</span></h2>
+        <textarea id="goal-input" rows="3"
+          placeholder="例如:给 101PPT 教育资产找一条新的变现路径…"
+          oninput="App.keepGoal(this.value)">${esc(goalText)}</textarea>
+        <div class="toolbar">
+          <button class="primary" onclick="App.goalRun()" ${goalRunning || !S.api_key_configured ? 'disabled' : ''}>
+            ${goalRunning ? '<span class="spinner"></span> AI 选结构并推荐中…' : '🎯 AI 选结构并推荐组合'}
+          </button>
+          ${!S.api_key_configured ? '<span class="muted" style="color:#b45309">需先配置 ANTHROPIC_API_KEY</span>' : ''}
+        </div>
+      </div>`;
+
     const pickRows = S.creatives.map((c) => {
       const st = structureOfCreative(c);
       const combosOfC = S.combos.filter((x) => x.creative_id === c.id);
       return `<div class="staged-item" style="cursor:pointer" onclick="App.openInWorkbench('${c.id}')">
         <div class="formula">
-          <b>${esc(c.title)}</b>
+          ${c.kind === 'goal' ? '<span class="tag ai_invented">🎯 命题</span> ' : ''}<b>${esc(c.title)}</b>
           <span class="muted">· ${esc(st ? st.name : '?')} · 组合 ${combosOfC.length} 个(收藏 ${combosOfC.filter((x) => x.starred).length})</span>
           <div class="muted">${esc(c.raw_input.slice(0, 60))}${c.raw_input.length > 60 ? '…' : ''}</div>
         </div>
@@ -125,11 +144,11 @@ function renderWorkbench() {
 
     const pickCard = S.creatives.length ? `
       <div class="card">
-        <h2 style="margin-top:0">② 选择一个创意结构,开始举一反三 <span class="muted" style="font-weight:400">基于该结构的全部变量与参数,组合生成新方案</span></h2>
+        <h2 style="margin-top:0">③ 选择一个创意结构,开始举一反三 <span class="muted" style="font-weight:400">基于该结构的全部变量与参数,组合生成新方案</span></h2>
         ${pickRows}
       </div>` : '';
 
-    el.innerHTML = inputCard + pickCard;
+    el.innerHTML = inputCard + goalCard + pickCard;
     return;
   }
 
@@ -143,7 +162,8 @@ function renderWorkbench() {
     <div class="card">
       <div class="toolbar" style="margin:0">
         <button class="small" onclick="App.backToStart()">← 起点</button>
-        <label>当前创意</label>
+        <label>${creative.kind === 'goal' ? '当前命题' : '当前创意'}</label>
+        ${creative.kind === 'goal' ? '<span class="tag ai_invented">🎯</span>' : ''}
         <b>${esc(creative.title)}</b>
         <span class="muted">结构:${esc(structure.name)}</span>
         <span style="margin-left:auto"></span>
@@ -425,6 +445,41 @@ function confirmHtml() {
   </div>`;
 }
 
+// ---------- 命题理解确认:先对齐"AI 到底懂没懂你的命题",再花钱推荐 ----------
+function goalConfirmHtml() {
+  const structOptions = S.structures.map((st) =>
+    `<option value="${st.id}" ${st.id === goalDraft.structure_id ? 'selected' : ''}>${esc(st.name)}</option>`).join('');
+  const fitWarn = goalDraft.fit === 'poor'
+    ? `<div class="toolbar" style="background:#fef3c7;border:1px solid #eadfa0;border-radius:8px;padding:8px 12px">
+        <span>⚠ AI 认为现有结构都不太贴合你的命题,选了最接近的一个。你可以换个结构,或先解构一个相关创意把更合适的结构养出来。</span>
+      </div>` : '';
+  return `<div class="card">
+    <h2 style="margin-top:0">先确认 AI 有没有理解对你的命题 <span class="muted">(理解无误再推荐,避免跑偏浪费)</span></h2>
+    <div class="toolbar" style="margin:0"><label>你的命题</label></div>
+    <div class="creative-full" style="margin-bottom:12px">${esc(goalDraft.goal)}</div>
+
+    <label style="font-weight:600">AI 对你命题的理解(可直接改成你真正的意思)</label>
+    <textarea id="goal-interp" rows="4" style="margin-top:4px"
+      oninput="App.goalDraftEdit('interpretation', this.value)">${esc(goalDraft.interpretation)}</textarea>
+
+    <div class="toolbar" style="margin-top:12px">
+      <label>命题标题</label>
+      <input type="text" style="max-width:260px" value="${esc(goalDraft.title)}" onchange="App.goalDraftEdit('title', this.value)">
+      <label style="margin-left:12px">用哪个结构</label>
+      <select style="width:auto;min-width:180px" onchange="App.goalDraftEdit('structure_id', this.value)">${structOptions}</select>
+    </div>
+    ${goalDraft.why ? `<div class="muted" style="margin-top:6px">AI 选此结构的理由:${esc(goalDraft.why)}</div>` : ''}
+    ${fitWarn}
+
+    <div class="toolbar" style="margin-top:14px">
+      <button class="primary" onclick="App.goalConfirm()" ${goalRunning ? 'disabled' : ''}>
+        ${goalRunning ? '<span class="spinner"></span> 按此理解推荐组合中…' : '✓ 理解无误,推荐 5 个组合'}
+      </button>
+      <button onclick="App.goalDiscard()" ${goalRunning ? 'disabled' : ''}>放弃</button>
+    </div>
+  </div>`;
+}
+
 // ============================================================
 // 创意库:历史创意列表
 // ============================================================
@@ -443,13 +498,14 @@ function renderCreatives() {
       </div>
     </td></tr>` : '';
     return `<tr>
-      <td><b>${esc(c.title)}</b>${expanded ? '' : `<div class="muted" style="max-width:480px">${esc(c.raw_input.slice(0, 60))}${c.raw_input.length > 60 ? '…' : ''}</div>`}</td>
+      <td>${c.kind === 'goal' ? '<span class="tag ai_invented">🎯 命题</span> ' : ''}<b>${esc(c.title)}</b>${expanded ? '' : `<div class="muted" style="max-width:480px">${esc(c.raw_input.slice(0, 60))}${c.raw_input.length > 60 ? '…' : ''}</div>`}</td>
       <td>${esc(st ? st.name : '?')}</td>
       <td class="muted">${c.created_at.slice(0, 10)}</td>
       <td>
         <button class="small" onclick="App.toggleCreativeDetail('${c.id}')">${expanded ? '收起' : '查看全文'}</button>
         <button class="small" onclick="App.openInWorkbench('${c.id}')">打开工作台</button>
         <button class="small" onclick="App.renameCreative('${c.id}')">改标题</button>
+        <button class="small danger" onclick="App.deleteCreative('${c.id}')">删除</button>
       </td>
     </tr>${detail}`;
   }).join('') : '<tr><td colspan="4" class="muted">暂无创意,去工作台投入第一个吧。</td></tr>';
@@ -742,6 +798,56 @@ const App = {
       toast(`推荐失败:${e.message}`, 6000);
     }
     recommending = false; render();
+  },
+
+  // ---- 命题模式:目标 → AI 理解并选结构(第1步)→ 用户确认 → 推荐(第2步)----
+  keepGoal(v) { goalText = v; },
+
+  async goalRun() {
+    const goal = ($('#goal-input')?.value || goalText).trim();
+    if (!goal) return toast('请先描述你的目标');
+    goalText = goal;
+    goalRunning = true; render();
+    try {
+      const r = await api('POST', '/api/goal/interpret', { goal });
+      goalDraft = { goal, title: r.goal_title, interpretation: r.interpretation, structure_id: r.structure_id, fit: r.fit, why: r.why };
+      goalText = '';
+    } catch (e) {
+      toast(`理解失败:${e.message}(输入已保留,可重试)`, 6000);
+    }
+    goalRunning = false; render();
+  },
+
+  goalDraftEdit(k, v) { goalDraft[k] = v; if (k === 'structure_id') render(); },
+  goalDiscard() { if (confirm('放弃本次命题?')) { goalDraft = null; render(); } },
+
+  async goalConfirm() {
+    const g = goalDraft;
+    if (!g.interpretation.trim()) return toast('请先填写/确认 AI 对命题的理解');
+    goalRunning = true; render();
+    try {
+      const r = await api('POST', '/api/goal/confirm', {
+        goal: g.goal, interpretation: g.interpretation.trim(), title: g.title, structure_id: g.structure_id,
+      });
+      goalDraft = null;
+      await loadState();
+      currentCreativeId = r.creative_id; sel = {}; ctxExpanded = false;
+      render();
+      toast(`已按你确认的理解,用「${r.structure_name}」推荐了 ${r.inserted} 个组合进暂存区`, 8000);
+    } catch (e) {
+      toast(`推荐失败:${e.message}`, 6000);
+    }
+    goalRunning = false; render();
+  },
+
+  async deleteCreative(id) {
+    const c = byId(S.creatives, id);
+    const n = S.combos.filter((x) => x.creative_id === id).length;
+    const starred = S.combos.filter((x) => x.creative_id === id && x.starred).length;
+    if (!confirm(`删除${c.kind === 'goal' ? '命题' : '创意'}「${c.title}」及其全部 ${n} 个组合${starred ? `(含 ${starred} 个已收藏方案)` : ''}?\n已入库的参数会保留在变量库中。此操作不可恢复。`)) return;
+    await api('DELETE', `/api/creatives/${id}`);
+    if (currentCreativeId === id) currentCreativeId = null;
+    await loadState(); render(); toast('已删除');
   },
 
   // ---- 创意信条 ----

@@ -114,6 +114,7 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
 5. scenario:讲一个具体的应用场景故事——一个具体的用户是谁、他遇到什么情况、他怎么用这个产品/服务、每一步发生什么、钱在哪个环节怎么付。要像讲例子一样讲,不要罗列概念。
 6. min_validation 必须是一周内可执行的、具体的最小验证动作(写清楚做什么、找谁、看什么指标)。
 7. 上下文若含「创意信条」(用户沉淀的长期打法),在自然贴合时优先体现在方案中,但不要生搬硬套。
+8. 上下文若给的是「用户目标」而非创意原文,说明这是命题模式:方案必须直接服务该目标,summary/scenario 都要能回答"这怎么达成用户的目标"。**字面理解目标**:目标中提到的具体事物(产品/工艺/渠道/资源)是用户真实拥有或想真实使用的题材,必须作为方案中的真实要素,禁止当成类比或隐喻;上下文若含「用户确认的理解」,一切以它为准,不要复杂化。
 
 只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
 {
@@ -128,15 +129,19 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
   }
 }`;
 
-function buildPromptB(creative, structure, comboView, signals = []) {
-  const ctx = {
-    创意原文: creative.raw_input,
-    结构定义: {
-      name: structure.name, description: structure.description,
-      slots: structure.slots.map((sl) => ({ name: sl.name, variable_db: sl.variable_db_name, multi_select: !!sl.multi_select })),
-    },
-    用户选中的组合: comboView, // { 槽位名: ["参数标签"] 或 "WILDCARD" 或 "AUTO" }
+function buildPromptB(creative, structure, comboView, signals = [], goalInfo = null) {
+  const ctx = {};
+  if (goalInfo) {
+    ctx.用户目标 = creative.raw_input;
+    if (goalInfo.interpretation) ctx.用户确认的理解 = goalInfo.interpretation;
+  } else {
+    ctx.创意原文 = creative.raw_input;
+  }
+  ctx.结构定义 = {
+    name: structure.name, description: structure.description,
+    slots: structure.slots.map((sl) => ({ name: sl.name, variable_db: sl.variable_db_name, multi_select: !!sl.multi_select })),
   };
+  ctx.用户选中的组合 = comboView; // { 槽位名: ["参数标签"] 或 "WILDCARD" 或 "AUTO" }
   if (signals.length) ctx.创意信条 = signals;
   return `请把以下组合展开成完整方案。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
@@ -206,12 +211,78 @@ function buildPromptD(creative, structure, slotMenus, existingFormulas, signals,
   return `请基于种子创意推荐 5 个组合。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
 
+// ---------- Prompt E1:命题理解(先理解并选结构,用户确认后才推荐) ----------
+const SYSTEM_E1 = `你是"创意连连看"产品的命题理解引擎。用户带来一个目标/问题,你要先准确理解它,再从候选结构中选一个最贴合的。此阶段不推荐组合。
+
+理解目标(最重要,防跑偏):
+1. **字面优先**:目标中提到的具体事物(某种产品、工艺、渠道、资源)默认是用户真实拥有或想真实使用的题材,要把它当作未来方案里的真实要素;**禁止**把它当成类比、隐喻或方法论灵感来源,除非用户明确使用"类比""像……一样""借鉴"等字眼。
+2. **就简不就繁**:有多种解读时,选最直接、最贴近日常商业常识的那一种,不要复杂化、不要玄学化。
+3. interpretation:用一两句大白话复述你对目标的理解——用户手上有什么/想做什么/大概卖给谁/AI 或其他资产扮演什么角色。写得具体,让用户一眼能判断你有没有理解对。
+
+选结构:
+- 对照每个候选结构的关系骨架与目标的本质诉求,选最贴合的一个(structure_id 必须来自候选列表)。
+- fit:贴合给 "good";都不太贴合给 "poor"——此时仍选最接近的一个,并在 why 里说明差距在哪。
+- why:一句话说明为什么选它。
+- goal_title:为这次命题起一个 12 字以内的短标题。
+
+只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
+{ "interpretation": "...", "structure_id": "...", "fit": "good" 或 "poor", "why": "...", "goal_title": "..." }`;
+
+function buildPromptE1(goal, candidates) {
+  const ctx = { 用户目标: goal, 候选结构: candidates };
+  return `请理解以下命题并选择结构。上下文:\n${JSON.stringify(ctx, null, 2)}`;
+}
+
+// ---------- Prompt E:命题引擎(从目标出发:选结构 + 直接推荐组合) ----------
+const SYSTEM_E = `你是"创意连连看"产品的命题引擎。用户没有现成创意,只带来一个目标/问题。你要做两件事:①从候选结构中选出最贴合该目标的一个;②围绕目标直接推荐 5 个参数组合,供用户审阅后生成完整方案。
+
+理解目标(防跑偏):目标中提到的具体事物(产品/工艺/渠道/资源)默认是用户真实拥有或想真实使用的题材,必须作为推荐组合与方案中的真实要素,**禁止**当成类比或隐喻;上下文若含「用户确认的理解」,一切以它为准。有多种解读时选最直接的,不要复杂化。
+
+选结构:
+- 对照每个候选结构的关系骨架与目标的本质诉求,选最贴合的一个(structure_id 必须来自候选列表)。
+- fit:贴合给 "good";都不太贴合给 "poor"——此时仍选最接近的一个,并在 why 里说明差距在哪、建议用户先解构一个相关创意来养出更合适的结构。
+- why:一句话说明为什么选它(若有次优候选可顺带一提)。
+- goal_title:为这次命题起一个 12 字以内的短标题。
+- 若上下文注明"结构已指定",直接使用该结构,fit 给 "good",why 可从简。
+
+推荐组合(反爆炸,直接策展):
+1. 没有种子创意,你的锚点是:用户目标本身 + 「创意信条」(用户长期打法) + 「背景资产」(公司优势)。优先推荐能调用这些资产、体现这些信条的组合。
+2. 5 个推荐是回答该目标的 5 条不同战略路径,变异轴彼此不同(如:换人群/换出口/换收费方式/换资产组合),铺开探索,不要挤在同一方向。
+3. 优先使用所选结构槽位菜单中的已有参数(用 param_id 精确引用,禁止编造 id);某方向确实缺参数时该槽位可填 "WILDCARD"(全部推荐中总数不超过 2 个);取值对该路径不关键时填 "AUTO"。
+4. 不要与"已有组合"重复或实质等价(若提供)。
+5. reason 必须具体:一句话说清这条路径怎么达成用户的目标,不要空话。
+
+只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
+{
+  "structure_id": "候选结构 id",
+  "fit": "good" 或 "poor",
+  "why": "为什么选这个结构,一句话",
+  "goal_title": "12 字以内短标题",
+  "recommendations": [
+    { "axis": "变异轴,2-6 个字", "reason": "一句话", "selections": { "槽位名": ["prm_xxx"] 或 "WILDCARD" 或 "AUTO" } }
+  ]
+}
+规则:selections 必须覆盖所选结构的全部槽位;单选槽位的数组恰好 1 个 id,多选槽位 1-3 个 id。`;
+
+function buildPromptE(goal, candidates, existingFormulas, signals, contextLibs, structureFixed, interpretation = '') {
+  const ctx = {
+    用户目标: goal,
+  };
+  if (interpretation) ctx.用户确认的理解 = interpretation;
+  ctx.候选结构 = candidates; // [{id,name,description,slots:[{slot_name,multi_select,variable_db,params:[{id,label}]}]}]
+  if (structureFixed) ctx.说明 = '结构已指定(候选只有一个),直接使用它推荐组合';
+  if (existingFormulas.length) ctx.已有组合_请避开 = existingFormulas;
+  if (signals.length) ctx.创意信条 = signals;
+  if (contextLibs.length) ctx.背景资产 = contextLibs;
+  return `请为以下目标选结构并推荐 5 个组合。上下文:\n${JSON.stringify(ctx, null, 2)}`;
+}
+
 async function decompose(rawInput, structures, variableDbs) {
   return callClaude(SYSTEM_A, buildPromptA(rawInput, structures, variableDbs), 8000);
 }
 
-async function generatePlan(creative, structure, comboView, signals = []) {
-  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView, signals), 4000);
+async function generatePlan(creative, structure, comboView, signals = [], goalInfo = null) {
+  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView, signals, goalInfo), 4000);
 }
 
 async function expandLibrary(vdb, existingLabels, contextSlots) {
@@ -222,4 +293,14 @@ async function recommendCombos(creative, structure, slotMenus, existingFormulas,
   return callClaude(SYSTEM_D, buildPromptD(creative, structure, slotMenus, existingFormulas, signals, contextLibs), 4000);
 }
 
-module.exports = { decompose, generatePlan, expandLibrary, recommendCombos, MODEL };
+// 命题第一步:只理解目标 + 选结构(便宜,给用户确认)
+async function interpretGoal(goal, candidates) {
+  return callClaude(SYSTEM_E1, buildPromptE1(goal, candidates), 1500);
+}
+
+// 命题第二步:结构已定 + 用户确认的理解 → 推荐 5 个组合
+async function goalRecommend(goal, candidates, existingFormulas, signals, contextLibs, structureFixed = false, interpretation = '') {
+  return callClaude(SYSTEM_E, buildPromptE(goal, candidates, existingFormulas, signals, contextLibs, structureFixed, interpretation), 4000);
+}
+
+module.exports = { decompose, generatePlan, expandLibrary, recommendCombos, interpretGoal, goalRecommend, MODEL };

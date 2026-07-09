@@ -263,15 +263,17 @@ function insertRecommendations(creativeId, structure, slotMenus, recs, existingS
     const key = canonical(selections);
     if (seen.has(key)) { skipped++; continue; }
     seen.add(key);
-    ins.run(uid('cmb'), creativeId, JSON.stringify(selections), 'queued',
-      JSON.stringify({ axis: String(rec.axis || '').slice(0, 12), reason: String(rec.reason || '').slice(0, 200) }), t);
+    const note = { axis: String(rec.axis || '').slice(0, 12), reason: String(rec.reason || '').slice(0, 200) };
+    if (rec.broken) note.broken = String(rec.broken).slice(0, 40); // 突破推荐:该组合推翻了什么前提/核心
+    ins.run(uid('cmb'), creativeId, JSON.stringify(selections), 'queued', JSON.stringify(note), t);
     inserted++;
   }
   return { inserted, skipped };
 }
 
-// AI 推荐组合:一次产出 5 个进暂存区(不生成完整方案)。seed 创意走控制变量式
-// 举一反三(Prompt D);goal 命题走目标锚定推荐(Prompt E,结构已指定)
+// AI 推荐组合:一次产出 5 个进暂存区(不生成完整方案)。
+// mode 缺省:seed 创意走控制变量式举一反三(Prompt D);goal 命题走目标锚定推荐(Prompt E,结构已指定)。
+// mode=breakthrough:走突破引擎(Prompt F),推翻制胜核心与隐含前提,产出变革式组合。
 app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
   const creative = db.prepare('SELECT * FROM creatives WHERE id = ?').get(req.params.id);
   if (!creative) return res.status(404).json({ error: '创意不存在' });
@@ -282,18 +284,23 @@ app.post('/api/creatives/:id/recommend', wrap(async (req, res) => {
   const contextLibs = getContextLibs(new Set(structure.slots.map((sl) => sl.variable_db_id)));
   const signals = getEnabledSignals();
   const { existing, formulas } = existingFormulasOf(creative.id, structure);
+  const decomp = safeParse(creative.decomposition_json, {}) || {};
 
   let result;
-  if (creative.kind === 'goal') {
+  if (req.body && req.body.mode === 'breakthrough') {
+    // 解构时提取的隐含前提(老创意可能没有,Prompt F 会自行提炼)
+    const assumptions = Array.isArray(decomp.assumptions) ? decomp.assumptions : [];
+    const goalInfo = creative.kind === 'goal' ? { interpretation: decomp.interpretation || '' } : null;
+    result = await ai.breakthroughCombos(creative, structure, slotMenus, formulas, signals, contextLibs, assumptions, goalInfo);
+  } else if (creative.kind === 'goal') {
     const candidates = [{ id: structure.id, name: structure.name, description: structure.description, slots: slotMenus }];
-    const interpretation = safeParse(creative.decomposition_json, {}).interpretation || '';
-    result = await ai.goalRecommend(creative.raw_input, candidates, formulas, signals, contextLibs, true, interpretation);
+    result = await ai.goalRecommend(creative.raw_input, candidates, formulas, signals, contextLibs, true, decomp.interpretation || '');
   } else {
     result = await ai.recommendCombos(creative, structure, slotMenus, formulas, signals, contextLibs);
   }
 
   const { inserted, skipped } = insertRecommendations(creative.id, structure, slotMenus, result.recommendations || [], existing);
-  res.json({ inserted, skipped, core: result.core || [] });
+  res.json({ inserted, skipped, core: result.core || [], assumptions: result.assumptions || [] });
 }));
 
 // 命题模式第一步:理解目标 + 选结构(便宜、不落库),返回给用户确认
@@ -385,7 +392,10 @@ app.post('/api/combos/:id/generate', wrap(async (req, res) => {
   const goalInfo = creative.kind === 'goal'
     ? { interpretation: safeParse(creative.decomposition_json, {}).interpretation || '' }
     : null;
-  const result = await ai.generatePlan(creative, structure, comboView, signals, goalInfo);
+  // 突破推荐产出的组合带 broken 标记:生成方案时把突破意图传给 AI,方案要在"前提被推翻"的世界里成立
+  const note = combo.note ? safeParse(combo.note, null) : null;
+  const breakInfo = note && note.broken ? { 推翻: note.broken, 为什么可能成立: note.reason || '' } : null;
+  const result = await ai.generatePlan(creative, structure, comboView, signals, goalInfo, breakInfo);
   db.prepare("UPDATE combos SET status='generated', generated_plan=? WHERE id=?")
     .run(JSON.stringify(result), combo.id);
   res.json({ id: combo.id, result });

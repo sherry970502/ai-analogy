@@ -14,7 +14,7 @@ let ctxExpanded = false;      // 当前创意原文是否展开
 let libSelectedId = null;     // 库管理:当前选中的库
 let mergePick = [];
 let aiSuggest = null;         // 库管理 AI 补充:{ dbId, loading, items:[{label,reason,include}] }
-let recommending = false;     // 工作台:AI 推荐组合进行中
+let recommending = false;     // 工作台:AI 推荐组合进行中(false | 'steady' | 'breakthrough')
 let goalText = '';            // 起点:命题模式输入暂存
 let goalRunning = false;      // 命题模式:AI 理解/推荐进行中
 let goalDraft = null;         // 命题确认草稿:{ goal, title, interpretation, structure_id, fit, why }
@@ -238,7 +238,12 @@ function renderWorkbench() {
         <span style="margin-left:auto"></span>
         <button class="small primary" onclick="App.recommend()" ${recommending || !S.api_key_configured ? 'disabled' : ''}
           title="${S.api_key_configured ? 'AI 锁住种子创意的制胜核心,只变 1-2 格,推荐 5 个组合进暂存区' : '需先配置 ANTHROPIC_API_KEY'}">
-          ${recommending ? '<span class="spinner"></span> AI 推荐中…' : '✨ AI 推荐组合'}
+          ${recommending === 'steady' ? '<span class="spinner"></span> AI 推荐中…' : '✨ AI 推荐组合'}
+        </button>
+        <button class="small" onclick="App.recommend('breakthrough')" ${recommending || !S.api_key_configured ? 'disabled' : ''}
+          style="border-color:#fca5a5;color:#b91c1c"
+          title="${S.api_key_configured ? '反着来:AI 找出创意的制胜核心与隐含前提,逐条推翻,推荐 5 个变革式组合' : '需先配置 ANTHROPIC_API_KEY'}">
+          ${recommending === 'breakthrough' ? '<span class="spinner"></span> 推翻前提中…' : '🚀 突破推荐'}
         </button>
       </div>
       ${stagedHtml}
@@ -262,11 +267,13 @@ function comboFormula(combo, structure) {
   }).join(' × ');
 }
 
-// AI 推荐的组合带 {axis, reason}:显示变异轴徽章 + 推荐理由
+// AI 推荐的组合带 {axis, reason, broken?}:显示变异轴徽章 + 突破标记 + 推荐理由
 function comboNoteHtml(combo) {
   const n = combo.note;
-  if (!n || (!n.axis && !n.reason)) return '';
-  return `<div class="muted" style="margin-top:2px">${n.axis ? `<span class="tag ai_invented">✨ ${esc(n.axis)}</span> ` : ''}${esc(n.reason || '')}</div>`;
+  if (!n || (!n.axis && !n.reason && !n.broken)) return '';
+  const axisTag = n.axis ? `<span class="tag ai_invented">✨ ${esc(n.axis)}</span> ` : '';
+  const brokenTag = n.broken ? `<span class="tag broken">🚀 推翻:${esc(n.broken)}</span> ` : '';
+  return `<div class="muted" style="margin-top:2px">${axisTag}${brokenTag}${esc(n.reason || '')}</div>`;
 }
 
 // ============================================================
@@ -783,17 +790,24 @@ const App = {
     toast(failed ? `生成完成:${queued.length - failed} 成功,${failed} 失败(回工作台暂存区可重试)` : `全部 ${queued.length} 个方案生成完成`);
   },
 
-  // AI 推荐组合:一次产出 5 个进暂存区,由用户审阅后再一键生成
-  async recommend() {
+  // AI 推荐组合:一次产出 5 个进暂存区,由用户审阅后再一键生成。
+  // 缺省=稳妥(控制变量式举一反三);mode='breakthrough'=突破(推翻制胜核心与隐含前提)
+  async recommend(mode) {
     if (recommending || !currentCreativeId) return;
-    recommending = true; render();
+    recommending = mode === 'breakthrough' ? 'breakthrough' : 'steady'; render();
     try {
-      const r = await api('POST', `/api/creatives/${currentCreativeId}/recommend`);
+      const r = await api('POST', `/api/creatives/${currentCreativeId}/recommend`,
+        mode === 'breakthrough' ? { mode: 'breakthrough' } : undefined);
       await loadState();
-      const coreMsg = (r.core || []).length
-        ? `;AI 判定的制胜核心:${r.core.map((c) => `${c.slot_name}=${byId(S.parameters, c.param_id)?.label || '?'}`).join('、')}`
-        : '';
-      toast(`AI 推荐了 ${r.inserted} 个组合进暂存区${r.skipped ? `,跳过重复 ${r.skipped} 个` : ''}${coreMsg}`, 7000);
+      if (mode === 'breakthrough') {
+        const asMsg = (r.assumptions || []).length ? `;识别的隐含前提:${r.assumptions.join('、')}` : '';
+        toast(`🚀 AI 推荐了 ${r.inserted} 个突破组合进暂存区${r.skipped ? `,跳过重复 ${r.skipped} 个` : ''}${asMsg}`, 9000);
+      } else {
+        const coreMsg = (r.core || []).length
+          ? `;AI 判定的制胜核心:${r.core.map((c) => `${c.slot_name}=${byId(S.parameters, c.param_id)?.label || '?'}`).join('、')}`
+          : '';
+        toast(`AI 推荐了 ${r.inserted} 个组合进暂存区${r.skipped ? `,跳过重复 ${r.skipped} 个` : ''}${coreMsg}`, 7000);
+      }
     } catch (e) {
       toast(`推荐失败:${e.message}`, 6000);
     }

@@ -58,10 +58,11 @@ async function callClaude(system, userContent, maxTokens = 8000) {
 // ---------- Prompt A:创意精准解构(独立的入库环节,只提取、不发散) ----------
 const SYSTEM_A = `你是"创意连连看"产品的解构引擎。用户投入一个商业创意,你把它剥掉表面名词、只留关系骨架,然后对照现有库做一次**精准的增量分析**:这个创意给库带来了什么补充?
 
-分析分三层,层层对照:
+分析分四层,层层对照:
 1. 结构层:创意的关系骨架是否匹配某个已有 Structure?语义一致就复用(match=existing);确实是新的关系骨架才提议新增结构类型(match=new,附槽位定义,槽位数 3-5 个)。
 2. 变量层:每个槽位优先映射到已有变量库(语义相近就复用,如"销售渠道"应复用"下游出口平台");库里确实没有对应主题时才提议新增变量库。
 3. 参数层:**只提取创意原文中明确出现或强暗示的参数**。宁缺毋滥:每个参数必须能在原文中找到依据,禁止凭空补充、禁止发散扩展(发散是后续"举一反三"阶段的事,不是解构的事)。一个槽位在原文中没有对应内容时,parameters 里就不要有这个槽位的条目。
+4. 前提层:提取 3-5 条这个创意**隐含依赖但没说出口的前提假设**——它们没有被任何槽位捕获,却是创意成立的默认条件(如"用户愿意付费给我们""平台只是中介""增长靠用户自发")。这仍是提取而非发散:每条前提必须是创意逻辑真实依赖的,推翻它创意就不再是原样成立。这些前提会在后续"突破推荐"阶段被逐条反转,用来产出变革式组合。每条 15 字以内的短句。
 
 其他要求:
 - creative_title:为创意起一个 12 字以内的短标题。
@@ -83,7 +84,8 @@ const SYSTEM_A = `你是"创意连连看"产品的解构引擎。用户投入一
   },
   "parameters": [
     { "slot_name": "槽位名", "label": "参数标签", "evidence": "原文中的依据(短引用)" }
-  ]
+  ],
+  "assumptions": ["隐含前提,15 字内短句,3-5 条"]
 }`;
 
 function buildPromptA(rawInput, structures, variableDbs) {
@@ -115,6 +117,7 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
 6. min_validation 必须是一周内可执行的、具体的最小验证动作(写清楚做什么、找谁、看什么指标)。
 7. 上下文若含「创意信条」(用户沉淀的长期打法),在自然贴合时优先体现在方案中,但不要生搬硬套。
 8. 上下文若给的是「用户目标」而非创意原文,说明这是命题模式:方案必须直接服务该目标,summary/scenario 都要能回答"这怎么达成用户的目标"。**字面理解目标**:目标中提到的具体事物(产品/工艺/渠道/资源)是用户真实拥有或想真实使用的题材,必须作为方案中的真实要素,禁止当成类比或隐喻;上下文若含「用户确认的理解」,一切以它为准,不要复杂化。
+9. 上下文若含「突破意图」,说明这个组合是刻意推翻某条常规前提/制胜核心的变革式尝试:方案必须在"该前提被推翻"的新世界里成立,禁止偷偷退回被推翻的常规做法;structure_logic 里要正面论证这个反转为什么行得通(什么条件下、对谁而言),risks 里如实写出反转带来的最大风险。
 
 只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
 {
@@ -129,7 +132,7 @@ const SYSTEM_B = `你是"创意连连看"产品的方案生成引擎。用户在
   }
 }`;
 
-function buildPromptB(creative, structure, comboView, signals = [], goalInfo = null) {
+function buildPromptB(creative, structure, comboView, signals = [], goalInfo = null, breakInfo = null) {
   const ctx = {};
   if (goalInfo) {
     ctx.用户目标 = creative.raw_input;
@@ -142,6 +145,7 @@ function buildPromptB(creative, structure, comboView, signals = [], goalInfo = n
     slots: structure.slots.map((sl) => ({ name: sl.name, variable_db: sl.variable_db_name, multi_select: !!sl.multi_select })),
   };
   ctx.用户选中的组合 = comboView; // { 槽位名: ["参数标签"] 或 "WILDCARD" 或 "AUTO" }
+  if (breakInfo) ctx.突破意图 = breakInfo; // { 推翻: "...", 为什么可能成立: "..." }
   if (signals.length) ctx.创意信条 = signals;
   return `请把以下组合展开成完整方案。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
@@ -209,6 +213,52 @@ function buildPromptD(creative, structure, slotMenus, existingFormulas, signals,
   if (signals.length) ctx.创意信条 = signals;
   if (contextLibs.length) ctx.背景资产 = contextLibs;
   return `请基于种子创意推荐 5 个组合。上下文:\n${JSON.stringify(ctx, null, 2)}`;
+}
+
+// ---------- Prompt F:突破推荐(变革式,推翻核心与隐含前提,一次产出 5 个) ----------
+const SYSTEM_F = `你是"创意连连看"产品的突破引擎。普通推荐(举一反三)会锁住种子创意的制胜核心、每次只微调 1-2 格;你反着来:专门产出**变革式组合**——推翻创意赖以成立的核心和隐含前提,探索"如果那个理所当然的东西不成立,这个生意还能怎么成立"。
+
+方法:
+1. 先找出种子创意的"制胜核心"(哪 1-2 个槽位取值是它成立的关键)和 3-5 条隐含前提(创意默认依赖、但没被任何槽位捕获的假设,如"用户付费给我们""平台只是中介""AI 是工具不是主体")。上下文若已提供「隐含前提」,以它为准,可补充。上下文若给的是「用户目标」而非种子创意,则提炼"达成该目标的常规路径所依赖的前提"。
+2. 每个推荐必须至少做到以下一条,并在 broken 字段用 15 字内写明推翻了什么:
+   a. **破核**:把制胜核心换成截然不同的取值,其余槽位围绕新核心重组;
+   b. **反转前提**:选一条隐含前提取反(如"用户付钱"→"我们付钱给用户","先有产品再找人"→"先聚人再长产品"),组合体现反转后的世界;
+   c. **远域移植**:某槽位填 "WILDCARD",从与商业无关的远域(宗教、游戏、保险、生物、民俗仪式等)移植一个机制,reason 里点明移植自哪里。
+3. 5 个推荐推翻的东西必须彼此不同,铺开变革方向,不要 5 个都在反转同一条前提。
+4. 相对种子创意的原始取值,每个推荐至少变动 3 个槽位(结构只有 3 个槽位时至少变动 2 个)。不要与"已有组合"重复或实质等价。
+5. **突破不等于胡闹**:每个组合仍必须能讲通"谁在什么场景下为什么买单"。reason 一句话写清:前提被推翻之后,这个生意为什么**反而**可能成立(新出现的动力/被释放的资源是什么)。讲不通的宁可不给。
+6. 选参数:优先用槽位菜单中已有参数(param_id 精确引用,禁止编造 id);WILDCARD 每个推荐最多 2 个、全部推荐合计不超过 5 个;取值不关键的槽位填 "AUTO"。
+7. 上下文若含「创意信条」与「背景资产」,可以作为反转后重组的素材,但不受其束缚——必要时信条本身也可以是被推翻的对象(在 broken 中写明)。
+
+只返回纯 JSON,不要 markdown 围栏,不要任何解释文字。JSON 结构:
+{
+  "assumptions": ["本次识别/沿用的隐含前提,15 字内短句,3-5 条"],
+  "recommendations": [
+    {
+      "axis": "变异轴,2-6 个字,如:反转付费方向",
+      "broken": "推翻了什么(前提/核心/常规),15 字内",
+      "reason": "一句话:推翻之后这个生意为什么反而成立,要具体",
+      "selections": { "槽位名": ["prm_xxx"] 或 "WILDCARD" 或 "AUTO" }
+    }
+  ]
+}
+规则:selections 必须覆盖所有槽位;单选槽位的数组恰好 1 个 id,多选槽位 1-3 个 id。`;
+
+function buildPromptF(creative, structure, slotMenus, existingFormulas, signals, contextLibs, assumptions, goalInfo = null) {
+  const ctx = {};
+  if (goalInfo) {
+    ctx.用户目标 = creative.raw_input;
+    if (goalInfo.interpretation) ctx.用户确认的理解 = goalInfo.interpretation;
+  } else {
+    ctx.种子创意全文 = creative.raw_input;
+  }
+  ctx.结构定义 = { name: structure.name, description: structure.description };
+  ctx.槽位菜单 = slotMenus;
+  if (assumptions && assumptions.length) ctx.隐含前提 = assumptions;
+  if (existingFormulas.length) ctx.已有组合_请避开 = existingFormulas;
+  if (signals.length) ctx.创意信条 = signals;
+  if (contextLibs.length) ctx.背景资产 = contextLibs;
+  return `请基于种子创意做突破推荐:推翻核心与隐含前提,给出 5 个变革式组合。上下文:\n${JSON.stringify(ctx, null, 2)}`;
 }
 
 // ---------- Prompt E1:命题理解(先理解并选结构,用户确认后才推荐) ----------
@@ -281,8 +331,8 @@ async function decompose(rawInput, structures, variableDbs) {
   return callClaude(SYSTEM_A, buildPromptA(rawInput, structures, variableDbs), 8000);
 }
 
-async function generatePlan(creative, structure, comboView, signals = [], goalInfo = null) {
-  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView, signals, goalInfo), 4000);
+async function generatePlan(creative, structure, comboView, signals = [], goalInfo = null, breakInfo = null) {
+  return callClaude(SYSTEM_B, buildPromptB(creative, structure, comboView, signals, goalInfo, breakInfo), 4000);
 }
 
 async function expandLibrary(vdb, existingLabels, contextSlots) {
@@ -291,6 +341,11 @@ async function expandLibrary(vdb, existingLabels, contextSlots) {
 
 async function recommendCombos(creative, structure, slotMenus, existingFormulas, signals, contextLibs) {
   return callClaude(SYSTEM_D, buildPromptD(creative, structure, slotMenus, existingFormulas, signals, contextLibs), 4000);
+}
+
+// 突破推荐:推翻制胜核心与隐含前提,产出变革式组合(与 recommendCombos 对偶)
+async function breakthroughCombos(creative, structure, slotMenus, existingFormulas, signals, contextLibs, assumptions, goalInfo = null) {
+  return callClaude(SYSTEM_F, buildPromptF(creative, structure, slotMenus, existingFormulas, signals, contextLibs, assumptions, goalInfo), 6000);
 }
 
 // 命题第一步:只理解目标 + 选结构(便宜,给用户确认)
@@ -303,4 +358,4 @@ async function goalRecommend(goal, candidates, existingFormulas, signals, contex
   return callClaude(SYSTEM_E, buildPromptE(goal, candidates, existingFormulas, signals, contextLibs, structureFixed, interpretation), 4000);
 }
 
-module.exports = { decompose, generatePlan, expandLibrary, recommendCombos, interpretGoal, goalRecommend, MODEL };
+module.exports = { decompose, generatePlan, expandLibrary, recommendCombos, breakthroughCombos, interpretGoal, goalRecommend, MODEL };
